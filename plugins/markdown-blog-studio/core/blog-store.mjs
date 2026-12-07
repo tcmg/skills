@@ -573,10 +573,122 @@ export async function getPostMtime(blogRoot, project, slug) {
   const fullPath = resolvePostPath(blogRoot, safeProject, `${safeSlug}.md`);
   await verifyNoSymlinkEscape(blogRoot, fullPath);
   const stat = await fs.stat(fullPath);
+  const suggestionsMtimeMs = await getSuggestionsMtime(blogRoot, safeProject, safeSlug);
   return {
     project: safeProject,
     slug: safeSlug,
-    mtimeMs: stat.mtimeMs
+    mtimeMs: stat.mtimeMs,
+    suggestionsMtimeMs
+  };
+}
+
+const MAX_SUGGESTIONS_BYTES = 512 * 1024; // 512 KB
+
+function sanitizeSuggestionItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const out = [];
+  const seenIds = new Set();
+  for (let i = 0; i < rawItems.length && out.length < 200; i += 1) {
+    const item = rawItems[i];
+    if (!item || typeof item !== 'object') continue;
+    const rawId = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `sug-${i + 1}`;
+    const id = seenIds.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    seenIds.add(id);
+    const type = item.type === 'comment' ? 'comment' : 'suggestion';
+    const mode = item.mode === 'insert_after' ? 'insert_after' : 'replace';
+    const status =
+      item.status === 'accepted' || item.status === 'dismissed' ? item.status : 'open';
+    const target = typeof item.target === 'string' ? item.target : '';
+    const replacement = typeof item.replacement === 'string' ? item.replacement : '';
+    const note = typeof item.note === 'string' ? item.note : '';
+    const author = typeof item.author === 'string' && item.author.trim() ? item.author.trim().slice(0, 48) : 'Agent';
+    const category =
+      typeof item.category === 'string' && item.category.trim() ? item.category.trim().slice(0, 32) : 'Suggestion';
+    if (!target.trim() && !note.trim()) continue;
+    out.push({
+      id,
+      type,
+      mode,
+      author,
+      category,
+      target,
+      replacement,
+      note,
+      status
+    });
+  }
+  return out;
+}
+
+export async function getSuggestionsMtime(blogRoot, project, slug) {
+  const safeProject = validateProject(project);
+  const safeSlug = normalizeSlug(slug);
+  const fullPath = resolvePostPath(blogRoot, safeProject, `${safeSlug}.suggestions.json`);
+  try {
+    await verifyNoSymlinkEscape(blogRoot, fullPath);
+    const stat = await fs.stat(fullPath);
+    return stat.isFile() ? stat.mtimeMs : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function readSuggestions(blogRoot, project, slug) {
+  const safeProject = validateProject(project);
+  const safeSlug = normalizeSlug(slug);
+  const fullPath = resolvePostPath(blogRoot, safeProject, `${safeSlug}.suggestions.json`);
+  try {
+    await verifyNoSymlinkEscape(blogRoot, fullPath);
+    const stat = await fs.stat(fullPath);
+    if (!stat.isFile() || stat.size > MAX_SUGGESTIONS_BYTES) {
+      return { project: safeProject, slug: safeSlug, mtimeMs: 0, items: [] };
+    }
+    const raw = await fs.readFile(fullPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const items = sanitizeSuggestionItems(Array.isArray(parsed) ? parsed : parsed?.items);
+    return {
+      project: safeProject,
+      slug: safeSlug,
+      mtimeMs: stat.mtimeMs,
+      items
+    };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { project: safeProject, slug: safeSlug, mtimeMs: 0, items: [] };
+    }
+    return { project: safeProject, slug: safeSlug, mtimeMs: 0, items: [] };
+  }
+}
+
+export async function saveSuggestions(blogRoot, project, slug, items) {
+  const safeProject = validateProject(project);
+  const safeSlug = normalizeSlug(slug);
+  const fullPath = resolvePostPath(blogRoot, safeProject, `${safeSlug}.suggestions.json`);
+  await verifyNoSymlinkEscape(blogRoot, fullPath);
+
+  const sanitized = sanitizeSuggestionItems(items);
+  const payload = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    items: sanitized
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_SUGGESTIONS_BYTES) {
+    throw new Error('Suggestions payload exceeds maximum size.');
+  }
+
+  const tempFilename = `tmp-sug-${safeSlug}-${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tempPath = resolvePostPath(blogRoot, safeProject, tempFilename);
+  await fs.writeFile(tempPath, serialized, { encoding: 'utf8', mode: 0o644 });
+  await fs.rename(tempPath, fullPath);
+  const stat = await fs.stat(fullPath);
+
+  return {
+    saved: true,
+    project: safeProject,
+    slug: safeSlug,
+    mtimeMs: stat.mtimeMs,
+    items: sanitized
   };
 }
 

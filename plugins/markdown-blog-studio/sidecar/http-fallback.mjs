@@ -182,7 +182,9 @@ export async function startHttpFallbackServer({
           '/api/read-asset': handlers.readAssetDataUrl,
           '/api/site-theme': handlers.siteTheme,
           '/api/spellcheck': handlers.spellcheck,
-          '/api/spellcheck-add': handlers.spellcheckAdd
+          '/api/spellcheck-add': handlers.spellcheckAdd,
+          '/api/suggestions-read': handlers.suggestionsRead,
+          '/api/suggestions-save': handlers.suggestionsSave
         };
 
         const handler = routes[pathname];

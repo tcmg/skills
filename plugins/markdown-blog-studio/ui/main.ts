@@ -15,7 +15,8 @@ import {
   type PostPayload,
   type PostSummary,
   type SiteThemePayload,
-  type StoreInitPayload
+  type StoreInitPayload,
+  type SuggestionItem
 } from './bridge';
 import { el, svgIcon } from './dom';
 import {
@@ -34,6 +35,7 @@ import {
   type SpellLanguage
 } from './spellcheck';
 import { summarizeAgentDiff } from './agent-diff';
+import { applySuggestionToMarkdown, findSuggestionRangesInDoc } from './suggestions';
 
 function statusTone(status: string): DropdownTone {
   if (status === 'published') return 'positive';
@@ -323,7 +325,12 @@ async function bootstrap(): Promise<void> {
     plusMenuOpen: false,
     saveTimer: null as number | null,
     toastTimer: null as number | null,
-    pendingUpload: null as { filename: string; base64Data: string; mimeType: string; bytes: number } | null
+    pendingUpload: null as { filename: string; base64Data: string; mimeType: string; bytes: number } | null,
+    suggestions: [] as SuggestionItem[],
+    suggestionsMtimeMs: 0,
+    suggestionsOpen: false,
+    suggestionsFilter: 'open' as 'open' | 'resolved',
+    activeSuggestionId: ''
   };
 
   let bridge: HostBridge;
@@ -900,6 +907,78 @@ async function bootstrap(): Promise<void> {
     'Pin'
   ) as HTMLButtonElement;
 
+  const suggestionsBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-secondary btn-sm suggestions-toggle-btn',
+      'aria-pressed': 'false',
+      title: 'Show or hide Google Docs-style agent suggestions & comments'
+    },
+    'Suggestions'
+  ) as HTMLButtonElement;
+
+  const floatingSuggestionsPill = el(
+    'button',
+    {
+      type: 'button',
+      className: 'floating-suggestions-pill blog-studio-ui-exempt',
+      hidden: true,
+      title: 'Open editorial suggestions & comments'
+    }
+  ) as HTMLButtonElement;
+
+  const suggestionsDrawerTitle = el('span', { className: 'suggestions-drawer-title', textContent: 'Suggestions' });
+  const suggestionsDrawerCount = el('span', { className: 'suggestions-count-badge', textContent: '0' });
+  const suggestionsFilterOpenBtn = el(
+    'button',
+    { type: 'button', className: 'suggestions-filter-btn is-active', 'aria-pressed': 'true' },
+    'Open'
+  ) as HTMLButtonElement;
+  const suggestionsFilterResolvedBtn = el(
+    'button',
+    { type: 'button', className: 'suggestions-filter-btn', 'aria-pressed': 'false' },
+    'Resolved'
+  ) as HTMLButtonElement;
+  const suggestionsAcceptAllBtn = el(
+    'button',
+    { type: 'button', className: 'btn btn-primary btn-xs' },
+    'Accept all'
+  ) as HTMLButtonElement;
+  const suggestionsDismissAllBtn = el(
+    'button',
+    { type: 'button', className: 'btn btn-secondary btn-xs' },
+    'Dismiss all'
+  ) as HTMLButtonElement;
+  const suggestionsCloseBtn = el(
+    'button',
+    { type: 'button', className: 'suggestions-close-btn', 'aria-label': 'Close suggestions panel', title: 'Close' },
+    '×'
+  ) as HTMLButtonElement;
+  const suggestionsListEl = el('div', { className: 'suggestions-list' });
+
+  const suggestionsDrawer = el(
+    'aside',
+    {
+      className: 'suggestions-drawer blog-studio-ui-exempt',
+      hidden: true,
+      'aria-label': 'Editorial suggestions and comments'
+    },
+    el(
+      'div',
+      { className: 'suggestions-drawer-header' },
+      el('div', { className: 'suggestions-header-title-row' }, suggestionsDrawerTitle, suggestionsDrawerCount),
+      suggestionsCloseBtn
+    ),
+    el(
+      'div',
+      { className: 'suggestions-drawer-controls' },
+      el('div', { className: 'suggestions-filter-tabs' }, suggestionsFilterOpenBtn, suggestionsFilterResolvedBtn),
+      el('div', { className: 'suggestions-batch-actions' }, suggestionsAcceptAllBtn, suggestionsDismissAllBtn)
+    ),
+    suggestionsListEl
+  );
+
   const topHeader = el(
     'header',
     { className: 'studio-topbar' },
@@ -920,7 +999,7 @@ async function bootstrap(): Promise<void> {
           critiqueBtn,
           expandBtn
         ),
-        el('div', { className: 'topbar-right' }, saveBadge, statsChip, themeSwitcher, siteChromeBtn, popoutBtn, pinTopbarBtn)
+        el('div', { className: 'topbar-right' }, saveBadge, statsChip, suggestionsBtn, themeSwitcher, siteChromeBtn, popoutBtn, pinTopbarBtn)
       ),
       el(
         'div',
@@ -952,7 +1031,9 @@ async function bootstrap(): Promise<void> {
     { className: 'studio-shell' },
     topbarDock,
     floatingStatsBox,
+    floatingSuggestionsPill,
     studioWorkspaceEl,
+    suggestionsDrawer,
     bubbleMenuEl,
     spellPopoverEl,
     agentStatusCard,
@@ -1137,6 +1218,385 @@ async function bootstrap(): Promise<void> {
   // --- Real Dictionary Spellcheck (Visual Edit Squiggles + Click-to-Fix Popover) ---
   const spellDecoKey = new PluginKey<DecorationSet>('spellDecorations');
   const agentDecoKey = new PluginKey<DecorationSet>('agentPendingHighlight');
+  const suggestionDecoKey = new PluginKey<DecorationSet>('editorialSuggestions');
+
+  function buildSuggestionDecorations(doc: Parameters<typeof findSuggestionRangesInDoc>[0]): DecorationSet {
+    const ranges = findSuggestionRangesInDoc(doc, state.suggestions);
+    if (ranges.length === 0) return DecorationSet.empty;
+    const decos = ranges.map((r) => {
+      const classes = ['suggestion-inline-mark', r.type === 'comment' ? 'is-comment' : 'is-suggestion'];
+      if (r.id === state.activeSuggestionId) classes.push('is-active');
+      return Decoration.inline(r.from, r.to, {
+        class: classes.join(' '),
+        'data-suggestion-id': r.id
+      });
+    });
+    return DecorationSet.create(doc, decos);
+  }
+
+  function refreshSuggestionDecorations(): void {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta(suggestionDecoKey, true));
+  }
+
+  function setSuggestionsOpen(open: boolean): void {
+    state.suggestionsOpen = open;
+    suggestionsDrawer.hidden = !open;
+    shell.classList.toggle('has-suggestions-open', open);
+    suggestionsBtn.setAttribute('aria-pressed', String(open));
+    suggestionsBtn.classList.toggle('is-pinned', open);
+    updateSuggestionsBadges();
+  }
+
+  function updateSuggestionsBadges(): void {
+    const openCount = state.suggestions.filter((s) => s.status === 'open').length;
+    const totalCount = state.suggestions.length;
+    suggestionsDrawerCount.textContent = String(openCount);
+    suggestionsBtn.textContent = openCount > 0 ? `Suggestions (${openCount})` : 'Suggestions';
+    suggestionsBtn.hidden = totalCount === 0 && !state.suggestionsOpen;
+    if (openCount > 0 && !state.suggestionsOpen) {
+      floatingSuggestionsPill.textContent = `${openCount} ${openCount === 1 ? 'suggestion' : 'suggestions'}`;
+      floatingSuggestionsPill.hidden = false;
+    } else {
+      floatingSuggestionsPill.hidden = true;
+    }
+    const openSuggestionsOnly = state.suggestions.filter((s) => s.status === 'open' && s.type === 'suggestion').length;
+    suggestionsAcceptAllBtn.hidden = state.suggestionsFilter !== 'open' || openSuggestionsOnly === 0;
+    suggestionsDismissAllBtn.hidden = state.suggestionsFilter !== 'open' || openCount === 0;
+  }
+
+  function scrollEditorToSuggestion(id: string): void {
+    state.activeSuggestionId = id;
+    refreshSuggestionDecorations();
+    renderSuggestionsDrawer();
+    if (state.viewMode === 'visual' && editor && !editor.isDestroyed) {
+      const markEl = tiptapHostEl.querySelector<HTMLElement>(`[data-suggestion-id="${CSS.escape(id)}"]`);
+      if (markEl) {
+        markEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+      // Also check title input if target matches title
+      const item = state.suggestions.find((s) => s.id === id);
+      if (item && titleInput.value.includes(item.target.replace(/^#\s+/, '').trim())) {
+        titleInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+
+  async function persistSuggestions(): Promise<void> {
+    if (!bridge?.saveSuggestions || !state.activeProject || !state.activeSlug) return;
+    try {
+      const saved = await bridge.saveSuggestions(state.activeProject, state.activeSlug, state.suggestions);
+      state.suggestionsMtimeMs = saved.mtimeMs;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save suggestions.');
+    }
+  }
+
+  async function acceptSuggestion(id: string): Promise<void> {
+    const item = state.suggestions.find((s) => s.id === id);
+    if (!item || item.type !== 'suggestion' || item.status !== 'open') return;
+    const result = applySuggestionToMarkdown(state.rawMarkdown, item);
+    if (!result.applied) {
+      showToast('Could not locate exact target text — it may have been edited already.');
+      return;
+    }
+    state.rawMarkdown = result.markdown;
+    item.status = 'accepted';
+    if (state.activeSuggestionId === id) state.activeSuggestionId = '';
+    if (editor) {
+      syncEditorContentFromRaw();
+      scheduleSpellCheck(true);
+    }
+    rawTextarea.value = state.rawMarkdown;
+    if (state.viewMode === 'raw') autoResizeRawTextarea();
+    if (state.viewMode === 'preview') void renderReadPreview();
+    updateStatsAndMetaUI();
+    renderSuggestionsDrawer();
+    refreshSuggestionDecorations();
+    scheduleAutoSave();
+    await persistSuggestions();
+    showToast('Suggestion accepted.');
+  }
+
+  async function dismissSuggestion(id: string): Promise<void> {
+    const item = state.suggestions.find((s) => s.id === id);
+    if (!item) return;
+    item.status = 'dismissed';
+    if (state.activeSuggestionId === id) state.activeSuggestionId = '';
+    renderSuggestionsDrawer();
+    refreshSuggestionDecorations();
+    await persistSuggestions();
+  }
+
+  async function reopenSuggestion(id: string): Promise<void> {
+    const item = state.suggestions.find((s) => s.id === id);
+    if (!item) return;
+    item.status = 'open';
+    renderSuggestionsDrawer();
+    refreshSuggestionDecorations();
+    await persistSuggestions();
+  }
+
+  async function acceptAllSuggestions(): Promise<void> {
+    let appliedCount = 0;
+    let nextMd = state.rawMarkdown;
+    for (const item of state.suggestions) {
+      if (item.status !== 'open' || item.type !== 'suggestion') continue;
+      const res = applySuggestionToMarkdown(nextMd, item);
+      if (res.applied) {
+        nextMd = res.markdown;
+        item.status = 'accepted';
+        appliedCount += 1;
+      }
+    }
+    if (appliedCount === 0) {
+      showToast('No matching open suggestions could be applied.');
+      return;
+    }
+    state.rawMarkdown = nextMd;
+    state.activeSuggestionId = '';
+    if (editor) {
+      syncEditorContentFromRaw();
+      scheduleSpellCheck(true);
+    }
+    rawTextarea.value = state.rawMarkdown;
+    if (state.viewMode === 'raw') autoResizeRawTextarea();
+    if (state.viewMode === 'preview') void renderReadPreview();
+    updateStatsAndMetaUI();
+    renderSuggestionsDrawer();
+    refreshSuggestionDecorations();
+    scheduleAutoSave();
+    await persistSuggestions();
+    showToast(`Accepted ${appliedCount} ${appliedCount === 1 ? 'suggestion' : 'suggestions'}.`);
+  }
+
+  async function dismissAllSuggestions(): Promise<void> {
+    let count = 0;
+    for (const item of state.suggestions) {
+      if (item.status === 'open') {
+        item.status = 'dismissed';
+        count += 1;
+      }
+    }
+    if (count === 0) return;
+    state.activeSuggestionId = '';
+    renderSuggestionsDrawer();
+    refreshSuggestionDecorations();
+    await persistSuggestions();
+    showToast(`Dismissed ${count} ${count === 1 ? 'item' : 'items'}.`);
+  }
+
+  function renderSuggestionsDrawer(): void {
+    updateSuggestionsBadges();
+    suggestionsFilterOpenBtn.classList.toggle('is-active', state.suggestionsFilter === 'open');
+    suggestionsFilterOpenBtn.setAttribute('aria-pressed', String(state.suggestionsFilter === 'open'));
+    suggestionsFilterResolvedBtn.classList.toggle('is-active', state.suggestionsFilter === 'resolved');
+    suggestionsFilterResolvedBtn.setAttribute('aria-pressed', String(state.suggestionsFilter === 'resolved'));
+
+    const filtered = state.suggestions.filter((item) =>
+      state.suggestionsFilter === 'open' ? item.status === 'open' : item.status !== 'open'
+    );
+
+    if (filtered.length === 0) {
+      suggestionsListEl.replaceChildren(
+        el(
+          'div',
+          { className: 'suggestions-empty' },
+          state.suggestionsFilter === 'open'
+            ? 'No open suggestions or comments for this article.'
+            : 'No resolved suggestions yet.'
+        )
+      );
+      return;
+    }
+
+    const cards = filtered.map((item) => {
+      const isComment = item.type === 'comment';
+      const isActive = item.id === state.activeSuggestionId;
+      const cardClasses = ['suggestion-card', isComment ? 'is-comment' : 'is-suggestion'];
+      if (isActive) cardClasses.push('is-active');
+      if (item.status !== 'open') cardClasses.push('is-resolved');
+
+      const headerChildren: HTMLElement[] = [
+        el('span', { className: `suggestion-cat-pill ${isComment ? 'is-comment' : 'is-suggestion'}`, textContent: item.category }),
+        el('span', { className: 'suggestion-author', textContent: item.author })
+      ];
+      if (item.status !== 'open') {
+        headerChildren.push(
+          el('span', {
+            className: `suggestion-status-tag is-${item.status}`,
+            textContent: item.status === 'accepted' ? 'Accepted' : 'Dismissed'
+          })
+        );
+      }
+
+      function renderSuggestionMarkdown(mdText: string, className: string): HTMLElement {
+        const host = el('div', { className });
+        const rawHtml = marked.parse(String(mdText || ''), { async: false, gfm: true, breaks: true }) as string;
+        const sanitized = DOMPurify.sanitize(String(rawHtml || ''), {
+          USE_PROFILES: { html: true },
+          FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style']
+        });
+        const parsed = new DOMParser().parseFromString(sanitized, 'text/html');
+        for (const a of parsed.body.querySelectorAll('a')) {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        }
+        host.append(...Array.from(parsed.body.childNodes));
+        return host;
+      }
+
+      const bodyChildren: HTMLElement[] = [];
+      if (item.type === 'suggestion') {
+        if (item.mode === 'insert_after') {
+          if (item.target) {
+            bodyChildren.push(
+              el(
+                'div',
+                { className: 'suggestion-insert-anchor' },
+                el('span', { className: 'suggestion-insert-label', textContent: 'Insert after:' }),
+                el('span', { className: 'suggestion-insert-excerpt', textContent: `“${item.target}”` })
+              )
+            );
+          }
+          bodyChildren.push(
+            el(
+              'div',
+              { className: 'suggestion-diff-row is-new' },
+              el('span', { className: 'suggestion-diff-prefix', textContent: '+' }),
+              renderSuggestionMarkdown(item.replacement || '', 'suggestion-diff-text')
+            )
+          );
+        } else {
+          if (item.target) {
+            bodyChildren.push(
+              el(
+                'div',
+                { className: 'suggestion-diff-row is-old' },
+                el('span', { className: 'suggestion-diff-prefix', textContent: '−' }),
+                renderSuggestionMarkdown(item.target, 'suggestion-diff-text')
+              )
+            );
+          }
+          bodyChildren.push(
+            el(
+              'div',
+              { className: 'suggestion-diff-row is-new' },
+              el('span', { className: 'suggestion-diff-prefix', textContent: '+' }),
+              renderSuggestionMarkdown(item.replacement || '*(delete)*', 'suggestion-diff-text')
+            )
+          );
+        }
+      } else if (item.target) {
+        bodyChildren.push(renderSuggestionMarkdown(item.target, 'suggestion-quote'));
+      }
+
+      if (item.note) {
+        bodyChildren.push(renderSuggestionMarkdown(item.note, 'suggestion-note'));
+      }
+
+      const actionButtons: HTMLElement[] = [];
+      if (item.status === 'open') {
+        if (item.type === 'suggestion') {
+          const acceptBtn = el('button', { type: 'button', className: 'btn btn-primary btn-xs suggestion-accept-btn' }, '✓ Accept') as HTMLButtonElement;
+          acceptBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void acceptSuggestion(item.id);
+          });
+          actionButtons.push(acceptBtn);
+        }
+        const dismissBtn = el(
+          'button',
+          { type: 'button', className: 'btn btn-secondary btn-xs' },
+          item.type === 'comment' ? '✓ Resolve' : '✕ Dismiss'
+        ) as HTMLButtonElement;
+        dismissBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void dismissSuggestion(item.id);
+        });
+        actionButtons.push(dismissBtn);
+      } else {
+        const reopenBtn = el('button', { type: 'button', className: 'btn btn-secondary btn-xs' }, 'Reopen') as HTMLButtonElement;
+        reopenBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void reopenSuggestion(item.id);
+        });
+        actionButtons.push(reopenBtn);
+      }
+
+      const cardEl = el(
+        'article',
+        { className: cardClasses.join(' '), 'data-suggestion-card': item.id },
+        el('div', { className: 'suggestion-card-header' }, ...headerChildren),
+        ...bodyChildren,
+        el('div', { className: 'suggestion-card-actions' }, ...actionButtons)
+      );
+
+      cardEl.addEventListener('click', () => {
+        if (item.status === 'open') {
+          scrollEditorToSuggestion(item.id);
+        }
+      });
+
+      return cardEl;
+    });
+
+    suggestionsListEl.replaceChildren(...cards);
+  }
+
+  async function loadSuggestionsForActivePost(autoOpenIfPresent = false): Promise<void> {
+    if (!bridge?.readSuggestions || !state.activeProject || !state.activeSlug) {
+      state.suggestions = [];
+      state.suggestionsMtimeMs = 0;
+      renderSuggestionsDrawer();
+      refreshSuggestionDecorations();
+      return;
+    }
+    try {
+      const payload = await bridge.readSuggestions(state.activeProject, state.activeSlug);
+      state.suggestions = payload.items || [];
+      state.suggestionsMtimeMs = payload.mtimeMs || 0;
+      state.activeSuggestionId = '';
+      const openCount = state.suggestions.filter((s) => s.status === 'open').length;
+      if (autoOpenIfPresent && openCount > 0) {
+        setSuggestionsOpen(true);
+      } else if (openCount === 0 && state.suggestions.length === 0) {
+        setSuggestionsOpen(false);
+      }
+      renderSuggestionsDrawer();
+      refreshSuggestionDecorations();
+    } catch {
+      state.suggestions = [];
+      state.suggestionsMtimeMs = 0;
+      renderSuggestionsDrawer();
+      refreshSuggestionDecorations();
+    }
+  }
+
+  suggestionsBtn.addEventListener('click', () => {
+    setSuggestionsOpen(!state.suggestionsOpen);
+  });
+  floatingSuggestionsPill.addEventListener('click', () => {
+    setSuggestionsOpen(true);
+  });
+  suggestionsCloseBtn.addEventListener('click', () => {
+    setSuggestionsOpen(false);
+  });
+  suggestionsFilterOpenBtn.addEventListener('click', () => {
+    state.suggestionsFilter = 'open';
+    renderSuggestionsDrawer();
+  });
+  suggestionsFilterResolvedBtn.addEventListener('click', () => {
+    state.suggestionsFilter = 'resolved';
+    renderSuggestionsDrawer();
+  });
+  suggestionsAcceptAllBtn.addEventListener('click', () => {
+    void acceptAllSuggestions();
+  });
+  suggestionsDismissAllBtn.addEventListener('click', () => {
+    void dismissAllSuggestions();
+  });
   const spellMisspelledMap = new Map<string, string[]>();
   const spellIgnoredWords = new Set<string>();
   let spellCheckTimer: number | null = null;
@@ -2211,12 +2671,20 @@ async function bootstrap(): Promise<void> {
       const coords = editor.view.coordsAtPos(selection.from);
       const stageRect = visualPane.getBoundingClientRect();
       const triggerSize = 26;
-      const gap = 10;
+      let inListItem = false;
+      for (let d = $from.depth; d > 0; d -= 1) {
+        const nodeName = $from.node(d).type.name;
+        if (nodeName === 'listItem' || nodeName === 'taskItem') {
+          inListItem = true;
+          break;
+        }
+      }
+      // Sit further left when inside a list item so the bullet/number marker is never covered.
+      const gap = inListItem ? 36 : 14;
       const cursorRelLeft = coords.left - stageRect.left;
       const lineMidY = (coords.top + coords.bottom) / 2;
 
-      // Keep the blinking text cursor 100% unobstructed: sit cleanly to the left of the caret
-      // whenever there's room in the gutter, or tuck neatly to its right on ultra-narrow panes.
+      // Keep both the blinking text cursor and any list bullet 100% unobstructed.
       const leftPos =
         coords.left >= triggerSize + gap + 4
           ? cursorRelLeft - triggerSize - gap
@@ -2429,6 +2897,41 @@ async function bootstrap(): Promise<void> {
             props: {
               decorations(editorState) {
                 return agentDecoKey.getState(editorState);
+              }
+            }
+          }),
+          new Plugin({
+            key: suggestionDecoKey,
+            state: {
+              init: (_, { doc }) => buildSuggestionDecorations(doc),
+              apply: (tr, oldSet, _, newState) => {
+                if (tr.getMeta(suggestionDecoKey) || tr.docChanged) {
+                  return buildSuggestionDecorations(newState.doc);
+                }
+                return oldSet;
+              }
+            },
+            props: {
+              decorations(editorState) {
+                return suggestionDecoKey.getState(editorState);
+              },
+              handleDOMEvents: {
+                click(_view, event) {
+                  const target = event.target as HTMLElement | null;
+                  const markEl = target?.closest<HTMLElement>('[data-suggestion-id]');
+                  const id = markEl?.getAttribute('data-suggestion-id');
+                  if (!id) return false;
+                  state.activeSuggestionId = id;
+                  state.suggestionsFilter = 'open';
+                  setSuggestionsOpen(true);
+                  renderSuggestionsDrawer();
+                  refreshSuggestionDecorations();
+                  window.requestAnimationFrame(() => {
+                    const card = suggestionsListEl.querySelector<HTMLElement>(`[data-suggestion-card="${CSS.escape(id)}"]`);
+                    card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  });
+                  return false;
+                }
               }
             }
           }),
@@ -3009,6 +3512,7 @@ async function bootstrap(): Promise<void> {
 
     updateStatsAndMetaUI();
     renderSelectors();
+    void loadSuggestionsForActivePost(true);
   }
 
   async function applyInitPayload(payload: StoreInitPayload): Promise<void> {
@@ -3560,6 +4064,12 @@ async function bootstrap(): Promise<void> {
           await applyLoadedPost(fresh);
           if (!completePendingAgentJobIfMatching(fresh.content)) {
             showToast('Synced external edit from disk.');
+          }
+        } else if (res && typeof res.suggestionsMtimeMs === 'number' && res.suggestionsMtimeMs > state.suggestionsMtimeMs + 10) {
+          await loadSuggestionsForActivePost(true);
+          const openCount = state.suggestions.filter((s) => s.status === 'open').length;
+          if (openCount > 0) {
+            showToast(`Loaded ${openCount} editorial ${openCount === 1 ? 'suggestion' : 'suggestions'}.`);
           }
         }
       } catch {

@@ -10,10 +10,12 @@ import {
   isFallbackBlogRoot,
   readAsset,
   readPost,
+  readSuggestions,
   rememberLastOpenedPost,
   resolveBlogRoot,
   saveAsset,
   savePost,
+  saveSuggestions,
   setActiveTarget,
   validateIdentifier,
   validateProject
@@ -164,6 +166,16 @@ export function createHandlers(options = {}) {
 
     async spellcheckAdd(payload = {}) {
       return addWordToUserDictionary(payload.word);
+    },
+
+    async suggestionsRead(payload = {}) {
+      const blogRoot = await ensureBlogRoot(payload);
+      return readSuggestions(blogRoot, payload.project, payload.slug);
+    },
+
+    async suggestionsSave(payload = {}) {
+      const blogRoot = await ensureBlogRoot(payload);
+      return saveSuggestions(blogRoot, payload.project, payload.slug, payload.items);
     }
   };
 }
@@ -249,6 +261,8 @@ async function main() {
     app.api('/api/site-theme', (data) => handlers.siteTheme(data));
     app.api('/api/spellcheck', (data) => handlers.spellcheck(data));
     app.api('/api/spellcheck-add', (data) => handlers.spellcheckAdd(data));
+    app.api('/api/suggestions-read', (data) => handlers.suggestionsRead(data));
+    app.api('/api/suggestions-save', (data) => handlers.suggestionsSave(data));
     app.api('/api/popout', async (data = {}) => {
       if (typeof data.blogRoot === 'string' && data.blogRoot.trim()) {
         handlers.selectDefaultBlogRoot(data.blogRoot);

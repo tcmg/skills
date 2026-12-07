@@ -67,6 +67,25 @@ export interface FocusTargetPayload {
   requestedAt: number;
 }
 
+export interface SuggestionItem {
+  id: string;
+  type: 'suggestion' | 'comment';
+  mode?: 'replace' | 'insert_after';
+  author: string;
+  category: string;
+  target: string;
+  replacement: string;
+  note: string;
+  status: 'open' | 'accepted' | 'dismissed';
+}
+
+export interface SuggestionsPayload {
+  project: string;
+  slug: string;
+  mtimeMs: number;
+  items: SuggestionItem[];
+}
+
 export interface HostBridge {
   mode: 'sidecar' | 'http' | 'mcp';
   init(params?: { preferredProject?: string; preferredSlug?: string; preferredPostProject?: string }): Promise<StoreInitPayload>;
@@ -79,7 +98,12 @@ export interface HostBridge {
     mergeCtx?: { baseContent?: string; expectedMtimeMs?: number }
   ): Promise<{ saved: boolean; mtimeMs: number; fullPath: string; merged?: boolean; content?: string }>;
   createPost(project: string, args: { title: string; slug?: string; status?: string }): Promise<PostPayload>;
-  getMtime(project: string, slug: string): Promise<{ mtimeMs: number; focusTarget?: FocusTargetPayload | null } | null>;
+  getMtime(
+    project: string,
+    slug: string
+  ): Promise<{ mtimeMs: number; suggestionsMtimeMs?: number; focusTarget?: FocusTargetPayload | null } | null>;
+  readSuggestions?(project: string, slug: string): Promise<SuggestionsPayload>;
+  saveSuggestions?(project: string, slug: string, items: SuggestionItem[]): Promise<SuggestionsPayload & { saved: boolean }>;
   uploadAsset(project: string, file: { filename: string; base64Data: string; mimeType: string }): Promise<UploadAssetResult>;
   resolveAssetUrl(project: string, rawSrc: string): string;
   loadAssetDataUrl?(project: string, rawSrc: string): Promise<string | null>;
@@ -218,10 +242,27 @@ function createHttpBridge(isSidecar: boolean, assetCache: Map<string, string>): 
     },
 
     async getMtime(project, slug) {
-      return httpRpc<{ mtimeMs: number; focusTarget?: FocusTargetPayload | null }>('/api/mtime', {
+      return httpRpc<{ mtimeMs: number; suggestionsMtimeMs?: number; focusTarget?: FocusTargetPayload | null }>('/api/mtime', {
         blogRoot: activeBlogRoot,
         project,
         slug
+      });
+    },
+
+    async readSuggestions(project, slug) {
+      return httpRpc<SuggestionsPayload>('/api/suggestions-read', {
+        blogRoot: activeBlogRoot,
+        project,
+        slug
+      });
+    },
+
+    async saveSuggestions(project, slug, items) {
+      return httpRpc<SuggestionsPayload & { saved: boolean }>('/api/suggestions-save', {
+        blogRoot: activeBlogRoot,
+        project,
+        slug,
+        items
       });
     },
 
